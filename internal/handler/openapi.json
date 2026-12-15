@@ -4,12 +4,12 @@
     "title": "Testhooks API",
     "version": "1",
     "summary": "Webhook URLs that record every request sent to them.",
-    "description": "The UI is built on this API, so anything it does you can script. Create an endpoint, give its capture URL (/h/{slug}) to a webhook provider, then read or wait for the requests that arrive. All bodies are JSON. Errors are {\"error\": \"...\"}: 400 for a bad request, 401 for a missing or wrong token, 403 for a read-only token on a write, 404 for a missing record, 500 for a database failure.",
+    "description": "The UI is built on this API, so anything it does you can script. Create an endpoint, give its capture URL (/h/{slug}) to a webhook provider, then read or wait for the requests that arrive. All bodies are JSON. Errors are {\"error\": \"...\"}: 400 for a bad request, 401 for a missing or wrong token, 403 for a read-only token on a write or for a password-protected endpoint without its access key (X-Testhooks-Key), 404 for a missing record, 500 for a database failure.",
     "license": { "name": "Apache-2.0", "identifier": "Apache-2.0" }
   },
   "externalDocs": { "description": "REST API reference", "url": "https://sarathsp06.github.io/testhooks/reference/api/" },
   "servers": [{ "url": "/", "description": "This Testhooks" }],
-  "security": [{ "bearer": [] }, {}],
+  "security": [{ "bearer": [] }, { "bearer": [], "endpointKey": [] }, { "endpointKey": [] }, {}],
   "tags": [
     { "name": "endpoints", "description": "Webhook URLs and their settings" },
     { "name": "requests", "description": "What the endpoints received" },
@@ -122,7 +122,7 @@
               "type": "object",
               "required": ["requests", "total", "limit", "offset"],
               "properties": {
-                "requests": { "type": "array", "items": { "$ref": "#/components/schemas/CapturedRequest" } },
+                "requests": { "type": "array", "items": { "oneOf": [{ "$ref": "#/components/schemas/CapturedRequest" }, { "$ref": "#/components/schemas/SealedRequest" }] } },
                 "total": { "type": "integer", "description": "How many requests the endpoint has stored, ignoring after" },
                 "limit": { "type": "integer" },
                 "offset": { "type": "integer" }
@@ -148,7 +148,7 @@
         "summary": "Get a request",
         "parameters": [{ "$ref": "#/components/parameters/includeHidden" }],
         "responses": {
-          "200": { "description": "The request in full", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CapturedRequest" } } } },
+          "200": { "description": "The request in full, or sealed on a password-protected endpoint", "content": { "application/json": { "schema": { "oneOf": [{ "$ref": "#/components/schemas/CapturedRequest" }, { "$ref": "#/components/schemas/SealedRequest" }] } } } },
           "404": { "$ref": "#/components/responses/NotFound" }
         }
       },
@@ -311,7 +311,8 @@
   },
   "components": {
     "securitySchemes": {
-      "bearer": { "type": "http", "scheme": "bearer", "description": "The server's AUTH_TOKEN, or its READ_TOKEN for GET only. Not needed when the server has no AUTH_TOKEN." }
+      "bearer": { "type": "http", "scheme": "bearer", "description": "The server's AUTH_TOKEN, or its READ_TOKEN for GET only. Not needed when the server has no AUTH_TOKEN." },
+      "endpointKey": { "type": "apiKey", "in": "header", "name": "X-Testhooks-Key", "description": "The access key of a password-protected endpoint: 64 hex characters derived from its password (see ProtectionConfig). Needed for every call about that endpoint and its requests; without it, reads of the endpoint show only protection.salt and protection.iterations, and everything else is 403. Sent alongside the bearer token when the server has one." }
     },
     "parameters": {
       "endpointID": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" }, "description": "The endpoint id" },
@@ -389,7 +390,20 @@
             }
           },
           "persist_requests": { "type": "boolean", "description": "Store browser-mode requests in the database too" },
-          "signature": { "$ref": "#/components/schemas/SignatureConfig" }
+          "signature": { "$ref": "#/components/schemas/SignatureConfig" },
+          "protection": { "$ref": "#/components/schemas/ProtectionConfig" }
+        }
+      },
+      "ProtectionConfig": {
+        "type": "object",
+        "description": "Makes the endpoint password-protected: requests are stored and streamed sealed with public_key and only callers with the access key may read or change the endpoint. Set on create only; an update keeps the stored one. Derive 64 bytes with PBKDF2-HMAC-SHA256(password, salt, iterations): the first 32 are an AES-256-GCM key wrapping the PKCS#8 P-256 private key, the last 32 the access key. See the REST API docs for the sealed format.",
+        "properties": {
+          "version": { "type": "integer", "const": 1, "readOnly": true },
+          "public_key": { "type": "string", "description": "Uncompressed P-256 public key (65 bytes), base64. Returned only with the access key" },
+          "salt": { "type": "string", "description": "PBKDF2 salt, 16 bytes or more, base64" },
+          "iterations": { "type": "integer", "minimum": 100000, "maximum": 10000000, "description": "PBKDF2 iterations; the UI uses 600000" },
+          "wrapped_key": { "type": "string", "description": "base64 of a 12-byte nonce and the AES-GCM encrypted PKCS#8 private key. Returned only with the access key" },
+          "key": { "type": "string", "writeOnly": true, "pattern": "^[0-9a-f]{64}$", "description": "The access key, hex. Write-only: only its hash is stored" }
         }
       },
       "SignatureConfig": {
@@ -404,6 +418,20 @@
           "id_header": { "type": "string", "default": "webhook-id" },
           "timestamp_header": { "type": "string", "default": "webhook-timestamp" },
           "signature_header": { "type": "string", "default": "webhook-signature" }
+        }
+      },
+      "SealedRequest": {
+        "type": "object",
+        "description": "A request of a password-protected endpoint. sealed opens, with the endpoint's private key, to the CapturedRequest JSON; forward_result and response_info are {\"sealed\": ...} objects that open to ForwardResult and ResponseInfo.",
+        "required": ["id", "endpoint_id", "size", "created_at", "sealed"],
+        "properties": {
+          "id": { "type": "string" },
+          "endpoint_id": { "type": "string" },
+          "size": { "type": "integer", "description": "Body size in bytes" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "sealed": { "type": "string", "description": "base64: 0x01, ephemeral P-256 public key (65 bytes), 12-byte nonce, AES-256-GCM ciphertext" },
+          "forward_result": { "type": "object", "properties": { "sealed": { "type": "string" } } },
+          "response_info": { "type": "object", "properties": { "sealed": { "type": "string" } } }
         }
       },
       "CapturedRequest": {

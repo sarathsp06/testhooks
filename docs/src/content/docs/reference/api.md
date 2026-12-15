@@ -5,7 +5,7 @@ description: Manage endpoints and captured requests over HTTP.
 
 The UI is built on this API, so anything it does you can script, with `curl`, the [command line](../cli/) or [`testhooks mcp`](../../guides/mcp/). All bodies are JSON. When [`AUTH_TOKEN`](../configuration/#security) is set, send `Authorization: Bearer <token>`.
 
-Errors look like `{"error": "endpoint not found"}`. A missing record is `404`; a database failure is `500`; a [read-only token](../../deployment/production/#a-read-only-token) on a write is `403`.
+Errors look like `{"error": "endpoint not found"}`. A missing record is `404`; a database failure is `500`; a [read-only token](../../deployment/production/#a-read-only-token) on a write is `403`, as is a call about a [password-protected endpoint](#password-protected-endpoints) without its access key.
 
 Every Testhooks also serves this API as an [OpenAPI 3.1 document](https://github.com/sarathsp06/testhooks/blob/main/internal/handler/openapi.json) at `GET /api/openapi.json`, without a token, for client generators and agents.
 
@@ -318,6 +318,57 @@ This is the "I'd pay for that" button. `endpoint_id` is optional and records whe
 | `signature.id_header` | string | Header that holds the message ID, for [senders with their own header names](../../guides/signatures/#senders-with-their-own-header-names) such as Svix's `svix-id`. Default `webhook-id` |
 | `signature.timestamp_header` | string | Header that holds the timestamp. Default `webhook-timestamp` |
 | `signature.signature_header` | string | Header that holds the signatures. Default `webhook-signature`. The three names must be valid header names and differ from each other, or saving is `400`. Re-signing writes the same three |
+| `protection` | object | Set on create to make the endpoint [password-protected](#password-protected-endpoints). Can't be added, changed or removed later: an update keeps the stored one and ignores what it is sent |
+
+## Password-protected endpoints
+
+A [password-protected endpoint](../../guides/password-protection/) stores and streams its requests encrypted, and answers only callers who send its access key in the `X-Testhooks-Key` header. All the key work is done by the client; the server never sees the password or the private key. The browser does it with WebCrypto in [`web/src/lib/protect.ts`](https://github.com/sarathsp06/testhooks/blob/main/web/src/lib/protect.ts), and Go clients can use [`internal/protect`](https://github.com/sarathsp06/testhooks/blob/main/internal/protect/protect.go).
+
+### Create one
+
+Make a P-256 key pair and a random salt of 16 bytes or more. Derive 64 bytes with PBKDF2-HMAC-SHA256 from the password, the salt and the iteration count. The first 32 bytes are an AES-256-GCM key that wraps the private key. The last 32 are the access key. Then send `config.protection`:
+
+| Field | | |
+|---|---|---|
+| `public_key` | string | The public key, uncompressed (65 bytes), base64 |
+| `salt` | string | The salt, base64 |
+| `iterations` | number | PBKDF2 iterations, 100,000 to 10,000,000. The UI uses 600,000 |
+| `wrapped_key` | string | base64 of a 12-byte nonce followed by the AES-GCM encryption of the PKCS#8 private key |
+| `key` | string | The access key, 64 hex characters. Write-only: the server keeps only its SHA-256 hash |
+
+A field that doesn't fit is `400`, with the field named in the error.
+
+### Unlock one
+
+Without the access key, `GET /api/endpoints/{id}`, `GET /api/slug/{slug}` and `GET /api/endpoints` show a protected endpoint with only what is needed to ask for the password:
+
+```json
+"config": {"protection": {"version": 1, "salt": "XfCW/He05JOaC1xDbQ7epg==", "iterations": 600000}}
+```
+
+Derive the keys from the password, then fetch the endpoint again with `X-Testhooks-Key: <access key>`. With the right key you get the whole config, including `protection.public_key` and `protection.wrapped_key`; with a wrong one you get the short form again. Unwrap the private key with the first 32 derived bytes.
+
+Every other call about the endpoint or its requests is `403` with `{"error": "this endpoint is password-protected: …", "protected": true}` without the key.
+
+### Read its requests
+
+Requests come back sealed:
+
+```json
+{
+  "id": "TH7ZWO3BAASRRYYB3XA7SV5B6W",
+  "endpoint_id": "GVVSBX3XBDCH2MTOM62VCIVZLB",
+  "size": 44,
+  "created_at": "2026-12-12T08:22:38Z",
+  "sealed": "AQS4…",
+  "response_info": {"sealed": "AQRm…"},
+  "forward_result": {"sealed": "AQT0…"}
+}
+```
+
+Each `sealed` value is base64 of: the byte `0x01`, an ephemeral P-256 public key (65 bytes), a 12-byte nonce, and AES-256-GCM ciphertext. The AES key is HKDF-SHA256 over the ECDH secret of the ephemeral key and the endpoint's private key, with an empty salt and info `testhooks sealed v1` followed by the ephemeral public key and the endpoint's public key. The opened `sealed` of a request is the request in the [usual shape](#get-a-request), minus the platform headers in [`HIDE_HEADERS`](../configuration/): those are dropped, not kept for `include_hidden`.
+
+The server can't read the stored requests, so `GET /api/requests/{reqId}/types`, `GET /api/endpoints/{id}/types` and [previewing a script](#try-a-script-on-a-request) with `request_id` are `409`. Decrypt the request and send it to [`POST /api/types`](#get-a-type-for-a-body) or as the preview's `request`.
 
 ## Capture
 

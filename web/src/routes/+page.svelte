@@ -5,6 +5,8 @@
 	import { getWebhookURL, formatTime, copyToClipboard, slugNameError, SLUG_NAME_MAX } from '$lib/utils';
 	import { Trash2, Copy, Plus, X, Check, Loader2 } from 'lucide-svelte';
 	import type { Endpoint } from '$lib/types';
+	import { createProtection } from '$lib/protect';
+	import { setUnlocked } from '$lib/unlocked';
 
 	let endpoints = $state<Endpoint[]>([]);
 	let loading = $state(true);
@@ -19,6 +21,20 @@
 	let newName = $state('');
 	let newSlugName = $state('');
 	let newMode = $state<'server' | 'browser'>('server');
+	let newProtect = $state(false);
+	let newPassword = $state('');
+	let newPasswordAgain = $state('');
+
+	const PASSWORD_MIN = 8;
+	const newPasswordError = $derived(
+		!newProtect
+			? null
+			: newPassword.length > 0 && newPassword.length < PASSWORD_MIN
+				? `Use at least ${PASSWORD_MIN} characters.`
+				: newPasswordAgain && newPasswordAgain !== newPassword
+					? "The passwords don't match."
+					: null
+	);
 
 	const modes = [
 		{
@@ -61,19 +77,31 @@
 		newName = '';
 		newSlugName = '';
 		newMode = 'server';
+		newProtect = false;
+		newPassword = '';
+		newPasswordAgain = '';
 	}
 
 	async function handleCreate(e?: SubmitEvent) {
 		e?.preventDefault();
-		if (creating || newSlugNameError) return;
+		if (creating || newSlugNameError || newPasswordError) return;
+		if (newProtect && (newPassword.length < PASSWORD_MIN || newPassword !== newPasswordAgain)) {
+			createError = newPassword.length < PASSWORD_MIN ? `Choose a password of at least ${PASSWORD_MIN} characters.` : "The passwords don't match.";
+			return;
+		}
 		creating = true;
 		createError = null;
 		try {
+			// The key pair is made here and locked with the password; the server
+			// only gets the public key and the locked private key.
+			const protection = newProtect ? await createProtection(newPassword) : null;
 			const ep = await createEndpoint({
 				name: newName || undefined,
 				slug_name: newSlugName.trim() || undefined,
-				mode: newMode
+				mode: newMode,
+				config: protection ? { protection: protection.setup } : undefined
 			});
+			if (protection) setUnlocked(protection.setup.public_key, protection.unlocked);
 			resetForm();
 			goto(`/${ep.slug}`);
 		} catch (err) {
@@ -232,6 +260,48 @@
 					</div>
 					<p class="m-0 text-[13px] text-faint">Not sure? Start on the server. You can switch any time.</p>
 				</fieldset>
+
+				<div class="flex flex-col gap-2.5">
+					<label class="flex gap-3 items-start cursor-pointer">
+						<input type="checkbox" bind:checked={newProtect} class="mt-[3px] w-4 h-4 accent-accent shrink-0" />
+						<span class="flex flex-col gap-1">
+							<span class="text-[15px] font-semibold text-ink">Protect with a password</span>
+							<span class="text-sm leading-normal text-body">
+								Requests are encrypted before they're saved, and the page asks for the password before showing them or changing settings.
+								The password never leaves your browser, so it can't be recovered: lose it and the requests can't be read.
+							</span>
+						</span>
+					</label>
+					{#if newProtect}
+						<div class="flex gap-3 flex-wrap pl-7">
+							<label class="flex flex-col gap-1.5 text-[13px] font-medium text-soft">
+								<span>Password</span>
+								<input
+									type="password"
+									bind:value={newPassword}
+									autocomplete="new-password"
+									aria-invalid={!!newPasswordError}
+									class="text-sm text-ink px-3 py-2.5 border rounded-[10px] bg-page w-[240px] max-w-full focus:outline-none focus:border-accent {newPasswordError ? 'border-danger/60' : 'border-line-strong'}"
+								/>
+							</label>
+							<label class="flex flex-col gap-1.5 text-[13px] font-medium text-soft">
+								<span>Password again</span>
+								<input
+									type="password"
+									bind:value={newPasswordAgain}
+									autocomplete="new-password"
+									aria-invalid={!!newPasswordError}
+									class="text-sm text-ink px-3 py-2.5 border rounded-[10px] bg-page w-[240px] max-w-full focus:outline-none focus:border-accent {newPasswordError ? 'border-danger/60' : 'border-line-strong'}"
+								/>
+							</label>
+						</div>
+						{#if newPasswordError}
+							<p class="m-0 pl-7 text-xs text-danger">{newPasswordError}</p>
+						{:else}
+							<p class="m-0 pl-7 text-[13px] text-faint">The URL still accepts webhooks from anyone; the password protects what they sent.</p>
+						{/if}
+					{/if}
+				</div>
 
 				{#if createError}
 					{@render errorBanner(createError, () => (createError = null))}

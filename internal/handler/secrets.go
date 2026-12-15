@@ -159,14 +159,6 @@ func (b secretBox) redact(ep db.Endpoint) db.Endpoint {
 	return ep
 }
 
-func (b secretBox) redactAll(eps []db.Endpoint) []db.Endpoint {
-	out := make([]db.Endpoint, len(eps))
-	for i, ep := range eps {
-		out[i] = b.redact(ep)
-	}
-	return out
-}
-
 // check verifies a request's signature against cfg, decrypting the stored
 // secret. A secret that can't be decrypted fails verification.
 func (b secretBox) check(cfg config.EndpointConfig, h http.Header, body []byte, receivedAt time.Time) *signature.Result {

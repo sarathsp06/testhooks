@@ -9,6 +9,8 @@
 import type { WSMessage } from './types';
 import { checkAuth, getAuthToken } from './api';
 import { AUTH_CHANGED_EVENT } from './auth.svelte';
+import { WS_KEY_PREFIX } from './protect';
+import { activeAccessKey, openMessage } from './unlocked';
 
 export type WSStatus = 'connecting' | 'connected' | 'disconnected';
 export type MessageHandler = (msg: WSMessage) => void;
@@ -32,6 +34,7 @@ export function createWSClient(slug: string): WSClient {
 	let opened = false;
 	let listening = false;
 	let checkingAuth = false;
+	let opening: Promise<void> = Promise.resolve();
 
 	// Reconnect straight away with the new token after sign-in, instead of
 	// waiting out the backoff.
@@ -69,9 +72,12 @@ export function createWSClient(slug: string): WSClient {
 
 		// Auth: send token via Sec-WebSocket-Protocol subprotocol.
 		// The server expects "auth.<token>" as a subprotocol.
+		// A password-protected endpoint's access key goes the same way, as
+		// "key.<access key>".
 		const token = getAuthToken();
-		const protocols = token ? [`auth.${token}`] : undefined;
-		ws = new WebSocket(url, protocols);
+		const access = activeAccessKey();
+		const offered = [...(token ? [`auth.${token}`] : []), ...(access ? [`${WS_KEY_PREFIX}${access}`] : [])];
+		ws = new WebSocket(url, offered.length ? offered : undefined);
 		opened = false;
 
 		ws.onopen = () => {
@@ -81,12 +87,17 @@ export function createWSClient(slug: string): WSClient {
 		};
 
 		ws.onmessage = (event) => {
+			let msg: WSMessage;
 			try {
-				const msg: WSMessage = JSON.parse(event.data);
-				messageHandlers.forEach((h) => h(msg));
+				msg = JSON.parse(event.data);
 			} catch {
-				// ignore malformed messages
+				return; // ignore malformed messages
 			}
+			// Open sealed messages one at a time, so they reach handlers in order.
+			opening = opening
+				.then(() => openMessage(msg))
+				.then((open) => messageHandlers.forEach((h) => h(open)))
+				.catch((err) => console.warn('Could not open a message for this endpoint:', err));
 		};
 
 		ws.onclose = () => {
