@@ -62,7 +62,7 @@ A `403` means the token was right but can't do that, where a `401` means it was 
 
 - **It doesn't stop anyone sending webhooks.** Capture URLs stay open, so anyone who knows a slug can post to it. They can't see anything back. To reject forged deliveries, turn on [signature verification](../../guides/signatures/) with **Reject invalid signatures**.
 - **It doesn't separate users.** Everyone with the token sees every endpoint. Changing it signs everyone out until they enter the new one.
-- **It doesn't encrypt anything.** Captured requests are stored as they arrived. Only signature secrets are encrypted at rest, with [`ENCRYPTION_KEYS`](../../guides/signatures/#how-secrets-are-stored).
+- **It doesn't encrypt anything.** Captured requests are stored as they arrived, unless the endpoint is [password-protected](../../guides/password-protection/). Signature secrets are encrypted at rest, with [`ENCRYPTION_KEYS`](../../guides/signatures/#how-secrets-are-stored).
 - **It's only as private as the browser.** Anyone using that browser profile can read the saved token. Sign out on shared machines.
 
 ## Behind a reverse proxy

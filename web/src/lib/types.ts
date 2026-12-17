@@ -1,4 +1,5 @@
 /** Types matching Go backend structs (db/queries.go) */
+import type { Protection } from './protect';
 
 export interface Endpoint {
 	id: string;
@@ -21,6 +22,8 @@ export interface EndpointConfig {
 	custom_response?: CustomResponse;
 	persist_requests?: boolean;
 	signature?: SignatureConfig;
+	/** Set on password-protected endpoints; see protect.ts. Set when created, never changed. */
+	protection?: Protection;
 	[key: string]: unknown;
 }
 
@@ -95,6 +98,8 @@ export interface CapturedRequest {
 	response_info?: ResponseInfoData;
 	/** How many headers the hosting platform added are left out of `headers` (HIDE_HEADERS). */
 	hidden_headers?: number;
+	/** On a password-protected endpoint, the request as sent by the server: open it with unlocked.ts. */
+	sealed?: string;
 }
 
 /** Storage limits (GET /api/limits), the optional note about a paid plan, and whether server-side forwarding may reach private addresses. */

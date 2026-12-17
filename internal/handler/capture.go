@@ -131,12 +131,12 @@ func (c *Capture) Shutdown(ctx context.Context) error {
 
 // forwardAsync runs a fire-and-forget forward in the background, bounded by
 // asyncSlots. When saturated the forward is skipped rather than queued.
-func (c *Capture) forwardAsync(slug, reqID string, stored bool, fwdReq forward.Request, target string, signed resignResult) {
+func (c *Capture) forwardAsync(slug, reqID string, stored bool, seal *sealer, fwdReq forward.Request, target string, signed resignResult) {
 	select {
 	case c.asyncSlots <- struct{}{}:
 	default:
 		c.log.Warn().Str("slug", slug).Str("request_id", reqID).Msg("async forward skipped: too many in flight")
-		c.publishForwardResult(slug, reqID, stored, forward.Result{URL: target, Error: "skipped: too many forwards in flight"}, signed)
+		c.publishForwardResult(slug, reqID, stored, seal, forward.Result{URL: target, Error: "skipped: too many forwards in flight"}, signed)
 		return
 	}
 	c.asyncWG.Add(1)
@@ -153,16 +153,16 @@ func (c *Capture) forwardAsync(slug, reqID string, stored bool, fwdReq forward.R
 		// Record that the forward started, so one that never finishes (the
 		// process stopped mid-forward) shows as such rather than as no result.
 		if stored {
-			c.record(reqID, "forward_result", forwardResultPayload{RequestID: reqID, URL: target, InProgress: true}, c.db.SetRequestForwardResult)
+			c.record(reqID, "forward_result", seal, forwardResultPayload{RequestID: reqID, URL: target, InProgress: true}, c.db.SetRequestForwardResult)
 		}
-		c.forwardNow(slug, reqID, stored, fwdReq, target, signed)
+		c.forwardNow(slug, reqID, stored, seal, fwdReq, target, signed)
 	}()
 }
 
 // forwardNow runs an async-mode forward to completion and publishes and
 // records its result. The caller has already answered, or will answer, the
 // sender with the default response.
-func (c *Capture) forwardNow(slug, reqID string, stored bool, fwdReq forward.Request, target string, signed resignResult) {
+func (c *Capture) forwardNow(slug, reqID string, stored bool, seal *sealer, fwdReq forward.Request, target string, signed resignResult) {
 	fwdCtx, fwdCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer fwdCancel()
 	result := c.forwarder.ForwardOne(fwdCtx, fwdReq, target)
@@ -172,7 +172,7 @@ func (c *Capture) forwardNow(slug, reqID string, stored bool, fwdReq forward.Req
 		c.log.Warn().Str("url", result.URL).Str("error", result.Error).
 			Int("status", result.StatusCode).Msg("async forward failed")
 	}
-	c.publishForwardResult(slug, reqID, stored, result, signed)
+	c.publishForwardResult(slug, reqID, stored, seal, result, signed)
 }
 
 // ServeHTTP captures any HTTP request sent to a webhook endpoint.
@@ -267,12 +267,21 @@ func (c *Capture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Verify Standard Webhooks signature (e.g. Sparrow deliveries) if configured.
 	req.Signature = c.secrets.check(epConfig, r.Header, body, time.Now())
 
+	// A password-protected endpoint seals everything it stores and shows. If
+	// that can't be done, nothing is kept or shown in the clear instead.
+	seal, err := sealerFor(epConfig)
+	if err != nil {
+		c.log.Error().Err(err).Str("slug", slug).Msg("protected endpoint has an unusable public key")
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
 	// ── STEP 1: Store (server mode, or browser mode with persist_requests) ──
 	// stored says whether req has a row to record the forward result and
 	// response on.
 	stored := false
 	if !isBrowserMode {
-		if err := c.db.InsertRequest(r.Context(), req); err != nil {
+		if err := c.insert(r.Context(), seal, req); err != nil {
 			c.log.Error().Err(err).Msg("failed to store request")
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
@@ -282,7 +291,7 @@ func (c *Capture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Browser mode with persistence: store in DB but continue with browser pipeline.
 		// Use the already-generated ID and timestamp. InsertRequest will overwrite them
 		// with DB-generated values which is fine — the DB ID becomes the canonical one.
-		if err := c.db.InsertRequest(r.Context(), req); err != nil {
+		if err := c.insert(r.Context(), seal, req); err != nil {
 			// Non-fatal for browser mode: log and continue with WS relay.
 			c.log.Warn().Err(err).Str("slug", slug).Msg("browser-mode persist failed, continuing with WS relay")
 		} else {
@@ -293,12 +302,11 @@ func (c *Capture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Enforced signature: reject after storing so the rejected attempt is still
 	// visible in the UI. 401 tells senders like Sparrow not to retry.
 	if epConfig.Signature != nil && epConfig.Signature.Enforce && req.Signature != nil && !req.Signature.Verified() {
-		data, _ := json.Marshal(c.hideHeaders.shown(req))
-		c.hub.Publish(endpoint.Slug, hub.Message{Type: "request", Data: data}, isBrowserMode)
+		c.publishRequest(endpoint.Slug, seal, req, isBrowserMode)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid webhook signature", "detail": req.Signature.Error})
-		c.publishResponseInfo(slug, req.ID, stored, http.StatusUnauthorized, nil, "invalid webhook signature", "application/json", "signature")
+		c.publishResponseInfo(slug, req.ID, stored, seal, http.StatusUnauthorized, nil, "invalid webhook signature", "application/json", "signature")
 		return
 	}
 
@@ -348,14 +356,13 @@ func (c *Capture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					Dur("duration", transformDur).Msg("transform dropped request")
 				// Publish the request to WS even if dropped (so UI shows it),
 				// then return default response.
-				data, _ := json.Marshal(c.hideHeaders.shown(req))
-				c.hub.Publish(endpoint.Slug, hub.Message{Type: "request", Data: data}, isBrowserMode)
+				c.publishRequest(endpoint.Slug, seal, req, isBrowserMode)
 				c.writeDefaultResponse(w, isBrowserMode, req.ID)
 				defStatus := http.StatusOK
 				if isBrowserMode {
 					defStatus = http.StatusAccepted
 				}
-				c.publishResponseInfo(slug, req.ID, stored, defStatus, nil, defaultResponseBody(req.ID), "application/json", "default")
+				c.publishResponseInfo(slug, req.ID, stored, seal, defStatus, nil, defaultResponseBody(req.ID), "application/json", "default")
 				return
 			}
 
@@ -407,25 +414,23 @@ func (c *Capture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the sender's connection is held open until the tab answers.
 		if browserDecidesReply(epConfig) {
 			if c.hub.HasSubscribers(slug) {
-				c.handleBrowserResponse(w, r, slug, req, stored, epConfig, body)
+				c.handleBrowserResponse(w, r, slug, req, stored, seal)
 				return
 			}
 			c.log.Debug().Str("slug", slug).Msg("browser-mode reply: no subscribers, using default")
 		}
 
 		// Publish to WebSocket hub.
-		data, _ := json.Marshal(c.hideHeaders.shown(req))
-		c.hub.Publish(endpoint.Slug, hub.Message{Type: "request", Data: data}, true)
+		c.publishRequest(endpoint.Slug, seal, req, true)
 		c.writeDefaultResponse(w, true, req.ID)
-		c.publishResponseInfo(slug, req.ID, stored, http.StatusAccepted, nil, defaultResponseBody(req.ID), "application/json", "default")
+		c.publishResponseInfo(slug, req.ID, stored, seal, http.StatusAccepted, nil, defaultResponseBody(req.ID), "application/json", "default")
 		return
 	}
 
 	// ── Server mode continues: Forward → Custom Response → HTTP Response ──
 
 	// Publish to WebSocket hub (so the browser UI sees it regardless of forward/handler).
-	data, _ := json.Marshal(c.hideHeaders.shown(req))
-	c.hub.Publish(endpoint.Slug, hub.Message{Type: "request", Data: data}, false)
+	c.publishRequest(endpoint.Slug, seal, req, false)
 
 	// ── STEP 3: Forward ──
 	var fwdResponse *wasm.ForwardResponse // populated only for sync forwarding
@@ -461,7 +466,7 @@ func (c *Capture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Publish forward result to browser for display.
-			c.publishForwardResult(slug, req.ID, stored, result, signed)
+			c.publishForwardResult(slug, req.ID, stored, seal, result, signed)
 
 			// Build ForwardResponse for the handler (even on failure, so the handler can inspect it).
 			respHeaders := make(map[string]string)
@@ -481,12 +486,12 @@ func (c *Capture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				// A function host may pause the server once the reply is
 				// sent, cutting a background forward short. Finish it first;
 				// the sender still gets the default reply, a little later.
-				c.forwardNow(slug, req.ID, stored, fwdReq, epConfig.ForwardURL, signed)
+				c.forwardNow(slug, req.ID, stored, seal, fwdReq, epConfig.ForwardURL, signed)
 			} else {
 				// Async: fire-and-forget, don't block the webhook response.
 				// Clone headers: the goroutine outlives this request.
 				fwdReq.Headers = http.Header(fwdReq.Headers).Clone()
-				c.forwardAsync(slug, req.ID, stored, fwdReq, epConfig.ForwardURL, signed)
+				c.forwardAsync(slug, req.ID, stored, seal, fwdReq, epConfig.ForwardURL, signed)
 			}
 		}
 	}
@@ -516,7 +521,7 @@ func (c *Capture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if status == 0 {
 					status = http.StatusOK
 				}
-				c.publishResponseInfo(slug, req.ID, stored, status, respHeaders, output.Body, ct, "handler")
+				c.publishResponseInfo(slug, req.ID, stored, seal, status, respHeaders, output.Body, ct, "handler")
 				return
 			}
 		}
@@ -536,13 +541,13 @@ func (c *Capture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if fwdResponse.Body != "" {
 			w.Write([]byte(fwdResponse.Body))
 		}
-		c.publishResponseInfo(slug, req.ID, stored, status, fwdResponse.Headers, fwdResponse.Body, fwdResponse.ContentType, "forward_passthrough")
+		c.publishResponseInfo(slug, req.ID, stored, seal, status, fwdResponse.Headers, fwdResponse.Body, fwdResponse.ContentType, "forward_passthrough")
 		return
 	}
 
 	// ── STEP 5: Default HTTP Response ──
 	c.writeDefaultResponse(w, false, req.ID)
-	c.publishResponseInfo(slug, req.ID, stored, http.StatusOK, nil, defaultResponseBody(req.ID), "application/json", "default")
+	c.publishResponseInfo(slug, req.ID, stored, seal, http.StatusOK, nil, defaultResponseBody(req.ID), "application/json", "default")
 }
 
 // browserDecidesReply reports whether a browser-mode endpoint's reply to the
@@ -559,19 +564,25 @@ func browserDecidesReply(epConfig config.EndpointConfig) bool {
 // handleBrowserResponse holds the HTTP connection open, sends a response_needed
 // message to the browser via WebSocket, and waits for the browser to return
 // a computed response (or times out).
-func (c *Capture) handleBrowserResponse(w http.ResponseWriter, r *http.Request, slug string, req *db.CapturedRequest, stored bool, epConfig config.EndpointConfig, body []byte) {
+func (c *Capture) handleBrowserResponse(w http.ResponseWriter, r *http.Request, slug string, req *db.CapturedRequest, stored bool, seal *sealer) {
 	// Register a pending response channel before publishing.
 	respCh, cleanup := c.hub.WaitForResponse(slug, req.ID)
 	defer cleanup()
 
 	// Build the response_needed message with the full request data.
 	type responseNeededData struct {
-		RequestID string              `json:"request_id"`
-		Request   *db.CapturedRequest `json:"request"`
+		RequestID string          `json:"request_id"`
+		Request   json.RawMessage `json:"request"`
+	}
+	reqData, err := seal.requestEvent(req)
+	if err != nil {
+		c.log.Error().Err(err).Str("request_id", req.ID).Msg("can't seal response_needed")
+		c.writeDefaultResponse(w, true, req.ID)
+		return
 	}
 	neededData, _ := json.Marshal(responseNeededData{
 		RequestID: req.ID,
-		Request:   req,
+		Request:   reqData,
 	})
 
 	// Publish response_needed to browser (not buffered — if no one is listening, it's lost).
@@ -582,12 +593,7 @@ func (c *Capture) handleBrowserResponse(w http.ResponseWriter, r *http.Request, 
 	c.hub.Publish(slug, msg, false)
 
 	// Also publish the normal "request" event so the request shows up in the UI list.
-	reqData, _ := json.Marshal(c.hideHeaders.shown(req))
-	reqMsg := hub.Message{
-		Type: "request",
-		Data: reqData,
-	}
-	c.hub.Publish(slug, reqMsg, true)
+	c.publishRequest(slug, seal, req, true)
 
 	// Wait for browser response or timeout.
 	ctx, cancel := context.WithTimeout(r.Context(), c.browserResponseTimeout)
@@ -629,13 +635,13 @@ func (c *Capture) handleBrowserResponse(w http.ResponseWriter, r *http.Request, 
 			source = "handler"
 		}
 		c.log.Debug().Str("slug", slug).Str("request_id", req.ID).Int("status", status).Str("source", source).Msg("browser response applied")
-		c.publishResponseInfo(slug, req.ID, stored, status, respHeaders, result.Body, ct, source)
+		c.publishResponseInfo(slug, req.ID, stored, seal, status, respHeaders, result.Body, ct, source)
 
 	case <-ctx.Done():
 		// Timeout — browser didn't respond in time. Send default.
 		c.log.Warn().Str("slug", slug).Str("request_id", req.ID).Dur("timeout", c.browserResponseTimeout).Msg("browser response timed out, using default")
 		c.writeDefaultResponse(w, true, req.ID)
-		c.publishResponseInfo(slug, req.ID, stored, http.StatusAccepted, nil, defaultResponseBody(req.ID), "application/json", "default")
+		c.publishResponseInfo(slug, req.ID, stored, seal, http.StatusAccepted, nil, defaultResponseBody(req.ID), "application/json", "default")
 	}
 }
 
@@ -703,7 +709,7 @@ type responseInfoPayload struct {
 // publishResponseInfo sends a response_info message over the WS hub so the
 // browser can display the HTTP response that was sent back to the webhook
 // caller, and records it on the request when stored is true.
-func (c *Capture) publishResponseInfo(slug string, reqID string, stored bool, status int, headers map[string]string, body string, contentType string, source string) {
+func (c *Capture) publishResponseInfo(slug string, reqID string, stored bool, seal *sealer, status int, headers map[string]string, body string, contentType string, source string) {
 	payload := responseInfoPayload{
 		RequestID:   reqID,
 		Status:      status,
@@ -712,15 +718,15 @@ func (c *Capture) publishResponseInfo(slug string, reqID string, stored bool, st
 		ContentType: contentType,
 		Source:      source,
 	}
-	data, err := json.Marshal(payload)
+	data, err := c.eventData(seal, reqID, payload)
 	if err != nil {
-		c.log.Warn().Err(err).Str("request_id", reqID).Msg("failed to marshal response_info")
+		c.log.Warn().Err(err).Str("request_id", reqID).Msg("failed to encode response_info")
 		return
 	}
 	c.hub.Publish(slug, hub.Message{Type: "response_info", Data: data}, false)
 	if stored {
 		payload.Body, payload.BodyTruncated = c.truncateStored(payload.Body)
-		c.record(reqID, "response_info", payload, c.db.SetRequestResponseInfo)
+		c.record(reqID, "response_info", seal, payload, c.db.SetRequestResponseInfo)
 	}
 }
 
@@ -740,8 +746,8 @@ func (c *Capture) truncateStored(body string) (string, bool) {
 // record saves a forward result or response on its request. It runs after
 // the webhook may have been answered (async forwards finish later), so it
 // doesn't use the request's context.
-func (c *Capture) record(reqID, what string, payload any, save func(context.Context, string, json.RawMessage) error) {
-	data, err := json.Marshal(payload)
+func (c *Capture) record(reqID, what string, seal *sealer, payload any, save func(context.Context, string, json.RawMessage) error) {
+	data, err := c.eventData(seal, "", payload)
 	if err != nil {
 		c.log.Warn().Err(err).Str("request_id", reqID).Msgf("failed to marshal %s", what)
 		return
@@ -778,7 +784,7 @@ type forwardResultPayload struct {
 // publishForwardResult sends a forward_result message over the WS hub so the
 // browser can display the forward target's response, and records it on the
 // request when stored is true.
-func (c *Capture) publishForwardResult(slug string, reqID string, stored bool, result forward.Result, signed resignResult) {
+func (c *Capture) publishForwardResult(slug string, reqID string, stored bool, seal *sealer, result forward.Result, signed resignResult) {
 	respHeaders := make(map[string]string)
 	for k, v := range result.ResponseHeaders {
 		if len(v) > 0 {
@@ -799,15 +805,15 @@ func (c *Capture) publishForwardResult(slug string, reqID string, stored bool, r
 		Resigned:        signed.Resigned,
 		ResignError:     signed.Error,
 	}
-	data, err := json.Marshal(payload)
+	data, err := c.eventData(seal, reqID, payload)
 	if err != nil {
-		c.log.Warn().Err(err).Str("request_id", reqID).Msg("failed to marshal forward_result")
+		c.log.Warn().Err(err).Str("request_id", reqID).Msg("failed to encode forward_result")
 		return
 	}
 	c.hub.Publish(slug, hub.Message{Type: "forward_result", Data: data}, false)
 	if stored {
 		payload.ResponseBody, payload.ResponseBodyTruncated = c.truncateStored(payload.ResponseBody)
-		c.record(reqID, "forward_result", payload, c.db.SetRequestForwardResult)
+		c.record(reqID, "forward_result", seal, payload, c.db.SetRequestForwardResult)
 	}
 }
 
@@ -826,4 +832,43 @@ func generateRequestID() string {
 	b[8] = (b[8] & 0x3f) | 0x80 // variant 1
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// insert stores req, sealed when the endpoint is protected. A sealed request
+// is stored as shown (without hidden headers), since the server can't filter
+// it later; req gets the stored ID and time either way.
+func (c *Capture) insert(ctx context.Context, seal *sealer, req *db.CapturedRequest) error {
+	if seal == nil {
+		return c.db.InsertRequest(ctx, req)
+	}
+	row, err := seal.storedRequest(c.hideHeaders.shown(req))
+	if err != nil {
+		return fmt.Errorf("%w: %v", errSealing, err)
+	}
+	if err := c.db.InsertRequest(ctx, row); err != nil {
+		return err
+	}
+	req.ID, req.CreatedAt = row.ID, row.CreatedAt
+	return nil
+}
+
+// publishRequest sends the "request" event for req, sealed when the endpoint
+// is protected. buffer keeps it for a browser tab that connects later.
+func (c *Capture) publishRequest(slug string, seal *sealer, req *db.CapturedRequest, buffer bool) {
+	data, err := seal.requestEvent(c.hideHeaders.shown(req))
+	if err != nil {
+		c.log.Error().Err(err).Str("request_id", req.ID).Msg("failed to encode request event")
+		return
+	}
+	c.hub.Publish(slug, hub.Message{Type: "request", Data: data}, buffer)
+}
+
+// eventData encodes a forward_result or response_info payload, sealed as
+// {"request_id": ..., "sealed": ...} when the endpoint is protected. Stored
+// copies leave out request_id (reqID "").
+func (c *Capture) eventData(seal *sealer, reqID string, payload any) (json.RawMessage, error) {
+	if seal == nil {
+		return json.Marshal(payload)
+	}
+	return seal.sealedObject(reqID, payload)
 }

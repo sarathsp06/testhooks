@@ -19,6 +19,12 @@ When `AUTH_TOKEN` is set, pass it as a subprotocol, since browsers can't set hea
 new WebSocket(url, [`auth.${token}`]);
 ```
 
+A [password-protected endpoint](../../guides/password-protection/) also needs its access key, as the subprotocol `key.<access key>`. Without it the upgrade is refused with `403`. Offer both when both apply; the server selects one:
+
+```js
+new WebSocket(url, [`auth.${token}`, `key.${accessKey}`]);
+```
+
 The server pings every 30 seconds. Up to `MAX_SUBSCRIBERS_PER_SLUG` clients (default 50) may connect per endpoint; beyond that, connections are closed with status `1013` (try again later).
 
 ## Messages from the server
@@ -35,6 +41,8 @@ Every message is `{"type": "...", "data": {...}}`.
 Both are also stored with server-mode requests and returned by [`GET /api/requests/{reqId}`](../api/), so a page opened later, or connected to a different server instance, still shows them.
 
 `source` in `response_info` is one of `default`, `handler`, `forward_passthrough` or `signature` (rejected by signature enforcement).
+
+On a password-protected endpoint the same messages carry sealed data instead: a `request` is `{"id", "endpoint_id", "size", "created_at", "sealed"}` as in the [REST API](../api/#password-protected-endpoints), `response_needed` carries such a request, and `response_info` and `forward_result` are `{"request_id", "sealed"}`. Open `sealed` to get the usual fields.
 
 Browser-mode endpoints buffer recent `request` messages in memory, so a client that reconnects within `RING_BUFFER_TTL_SECONDS` first receives what it missed.
 

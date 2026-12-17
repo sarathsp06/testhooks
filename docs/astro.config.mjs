@@ -62,6 +62,7 @@ export default defineConfig({
 						{ label: 'Forwarding', slug: 'guides/forwarding' },
 						{ label: 'Transforms and custom responses', slug: 'guides/scripts' },
 						{ label: 'Verifying signed webhooks', slug: 'guides/signatures' },
+						{ label: 'Password-protected endpoints', slug: 'guides/password-protection' },
 						{ label: 'Use it from an AI agent (MCP)', slug: 'guides/mcp' },
 					],
 				},

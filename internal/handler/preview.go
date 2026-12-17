@@ -92,6 +92,9 @@ func (a *API) PreviewScript(w http.ResponseWriter, r *http.Request) {
 		a.writeLookupError(w, err, "endpoint")
 		return
 	}
+	if !requireUnlocked(w, r, ep) {
+		return
+	}
 	if a.scripts == nil || !a.scripts.Ready() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scripts can't run on this server"})
 		return
@@ -181,6 +184,9 @@ func (a *API) previewInput(r *http.Request, ep *db.Endpoint, in previewRequest) 
 		}
 		if req.EndpointID != ep.ID {
 			return input, http.StatusBadRequest, "request_id must be a request this endpoint received"
+		}
+		if protectionOf(ep) != nil {
+			return input, http.StatusConflict, "this endpoint's requests are encrypted and the server can't read them: decrypt the request and send it as request"
 		}
 		req = a.hideHeaders.shown(req) // hidden headers never reach scripts
 		input = wasm.TransformInput{Method: req.Method, Path: req.Path, Body: string(req.Body), ContentType: req.ContentType}

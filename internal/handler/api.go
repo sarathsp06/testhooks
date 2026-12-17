@@ -87,9 +87,19 @@ func (a *API) sealConfig(w http.ResponseWriter, cfg, old json.RawMessage) (json.
 	return sealed, true
 }
 
-// writeEndpoint responds with ep, its signature secret redacted.
-func (a *API) writeEndpoint(w http.ResponseWriter, status int, ep *db.Endpoint) {
-	writeJSON(w, status, a.secrets.redact(*ep))
+// writeEndpoint responds with ep, its signature secret redacted. A protected
+// endpoint is shown in full only to a caller with its access key; anyone else
+// gets lockedView, which is what they need to ask for the password.
+func (a *API) writeEndpoint(w http.ResponseWriter, r *http.Request, status int, ep *db.Endpoint) {
+	writeJSON(w, status, a.endpointView(r, *ep))
+}
+
+// endpointView is ep as r may see it.
+func (a *API) endpointView(r *http.Request, ep db.Endpoint) db.Endpoint {
+	if !unlocked(r, &ep) {
+		return lockedView(ep)
+	}
+	return a.secrets.redact(ep)
 }
 
 // --- Endpoint handlers ---
@@ -136,6 +146,17 @@ func (a *API) CreateEndpoint(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	cfg, err = prepareProtection(cfg)
+	var badProtection protectionError
+	if errors.As(err, &badProtection) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		a.log.Error().Err(err).Msg("failed to prepare protection")
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
 
 	// Extract client identity for UX convenience (not access control).
 	clientID := r.Header.Get("X-Client-ID")
@@ -147,7 +168,8 @@ func (a *API) CreateEndpoint(w http.ResponseWriter, r *http.Request) {
 		a.writeSlugError(w, err, "failed to create endpoint")
 		return
 	}
-	a.writeEndpoint(w, http.StatusCreated, ep)
+	// The creator sent the access key in the config, so they may see it all.
+	writeJSON(w, http.StatusCreated, a.secrets.redact(*ep))
 }
 
 // slugAttempts is how many fresh slugs withNewSlug tries. With 2.2 billion
@@ -207,11 +229,12 @@ func (a *API) ListEndpoints(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
-	if endpoints == nil {
-		endpoints = []db.Endpoint{}
+	shown := make([]db.Endpoint, 0, len(endpoints))
+	for _, ep := range endpoints {
+		shown = append(shown, a.endpointView(r, ep))
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"endpoints": a.secrets.redactAll(endpoints),
+		"endpoints": shown,
 		"limit":     limit,
 		"offset":    offset,
 	})
@@ -225,7 +248,7 @@ func (a *API) GetEndpoint(w http.ResponseWriter, r *http.Request) {
 		a.writeLookupError(w, err, "endpoint")
 		return
 	}
-	a.writeEndpoint(w, http.StatusOK, ep)
+	a.writeEndpoint(w, r, http.StatusOK, ep)
 }
 
 // GetEndpointBySlug handles GET /api/slug/{slug}.
@@ -236,7 +259,7 @@ func (a *API) GetEndpointBySlug(w http.ResponseWriter, r *http.Request) {
 		a.writeLookupError(w, err, "endpoint")
 		return
 	}
-	a.writeEndpoint(w, http.StatusOK, ep)
+	a.writeEndpoint(w, r, http.StatusOK, ep)
 }
 
 // ResignRequest handles POST /api/endpoints/{id}/resign. In browser mode the
@@ -273,6 +296,9 @@ func (a *API) ResignRequest(w http.ResponseWriter, r *http.Request) {
 	ep, err := a.db.GetEndpointByID(r.Context(), r.PathValue("id"))
 	if err != nil {
 		a.writeLookupError(w, err, "endpoint")
+		return
+	}
+	if !requireUnlocked(w, r, ep) {
 		return
 	}
 	cfg := config.ParseEndpointConfig(ep.Config)
@@ -317,6 +343,9 @@ func (a *API) UpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		a.writeLookupError(w, err, "endpoint")
 		return
 	}
+	if !requireUnlocked(w, r, existing) {
+		return
+	}
 
 	var body struct {
 		Name     *string          `json:"name"`
@@ -355,6 +384,11 @@ func (a *API) UpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		if sealed, err = keepProtection(sealed, existing.Config); err != nil {
+			a.log.Error().Err(err).Msg("failed to keep protection")
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
 		config = sealed
 	}
 
@@ -384,7 +418,7 @@ func (a *API) UpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
-	a.writeEndpoint(w, http.StatusOK, ep)
+	a.writeEndpoint(w, r, http.StatusOK, ep)
 }
 
 // DeleteEndpoint handles DELETE /api/endpoints/{id}.
@@ -395,6 +429,9 @@ func (a *API) DeleteEndpoint(w http.ResponseWriter, r *http.Request) {
 	ep, err := a.db.GetEndpointByID(r.Context(), id)
 	if err != nil {
 		a.writeLookupError(w, err, "endpoint")
+		return
+	}
+	if !requireUnlocked(w, r, ep) {
 		return
 	}
 
@@ -431,6 +468,10 @@ func (a *API) ListRequests(w http.ResponseWriter, r *http.Request) {
 		a.writeLookupError(w, err, "endpoint")
 		return
 	}
+	if !requireUnlocked(w, r, ep) {
+		return
+	}
+	isSealed := protectionOf(ep) != nil
 
 	limit := 50
 	offset := 0
@@ -482,6 +523,10 @@ func (a *API) ListRequests(w http.ResponseWriter, r *http.Request) {
 		out := make([]any, 0, len(reqs))
 		for i := range reqs {
 			if !since.before(reqs[i].ID, reqs[i].CreatedAt) {
+				continue
+			}
+			if isSealed {
+				out = append(out, sealedView(&reqs[i]))
 				continue
 			}
 			a.secrets.annotate(epConfig, &reqs[i])
@@ -580,21 +625,47 @@ func (a *API) waitForRequests(ctx context.Context, slug string, wait time.Durati
 
 // GetRequest handles GET /api/requests/{reqId}.
 func (a *API) GetRequest(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("reqId")
-	req, err := a.db.GetRequest(r.Context(), id)
-	if err != nil {
-		a.writeLookupError(w, err, "request")
+	req, ep, ok := a.unlockedRequest(w, r)
+	if !ok {
 		return
 	}
-	if ep, err := a.db.GetEndpointByID(r.Context(), req.EndpointID); err == nil {
-		a.secrets.annotate(config.ParseEndpointConfig(ep.Config), req)
+	if protectionOf(ep) != nil {
+		writeJSON(w, http.StatusOK, sealedView(req))
+		return
 	}
+	a.secrets.annotate(config.ParseEndpointConfig(ep.Config), req)
 	writeJSON(w, http.StatusOK, a.shown(r, req))
+}
+
+// unlockedRequest loads the request named in the path and its endpoint, and
+// checks r may see them. It writes the error response and returns false when not.
+func (a *API) unlockedRequest(w http.ResponseWriter, r *http.Request) (*db.CapturedRequest, *db.Endpoint, bool) {
+	req, err := a.db.GetRequest(r.Context(), r.PathValue("reqId"))
+	if err != nil {
+		a.writeLookupError(w, err, "request")
+		return nil, nil, false
+	}
+	ep, err := a.db.GetEndpointByID(r.Context(), req.EndpointID)
+	if err != nil {
+		a.writeLookupError(w, err, "endpoint")
+		return nil, nil, false
+	}
+	if !requireUnlocked(w, r, ep) {
+		return nil, nil, false
+	}
+	return req, ep, true
 }
 
 // DeleteRequest handles DELETE /api/requests/{reqId}.
 func (a *API) DeleteRequest(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("reqId")
+	// Deleting stays idempotent: only a request that exists, on a protected
+	// endpoint, needs the access key.
+	if req, err := a.db.GetRequest(r.Context(), id); err == nil {
+		if ep, err := a.db.GetEndpointByID(r.Context(), req.EndpointID); err == nil && !requireUnlocked(w, r, ep) {
+			return
+		}
+	}
 	if err := a.db.DeleteRequest(r.Context(), id); err != nil {
 		a.log.Error().Err(err).Msg("failed to delete request")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -606,6 +677,14 @@ func (a *API) DeleteRequest(w http.ResponseWriter, r *http.Request) {
 // DeleteAllRequests handles DELETE /api/endpoints/{id}/requests.
 func (a *API) DeleteAllRequests(w http.ResponseWriter, r *http.Request) {
 	endpointID := r.PathValue("id")
+	ep, err := a.db.GetEndpointByID(r.Context(), endpointID)
+	if err != nil {
+		a.writeLookupError(w, err, "endpoint")
+		return
+	}
+	if !requireUnlocked(w, r, ep) {
+		return
+	}
 	if err := a.db.DeleteAllRequests(r.Context(), endpointID); err != nil {
 		a.log.Error().Err(err).Msg("failed to delete all requests")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})

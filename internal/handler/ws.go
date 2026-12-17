@@ -11,6 +11,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/sarathsp06/testhooks/internal/db"
 	"github.com/sarathsp06/testhooks/internal/hub"
+	"github.com/sarathsp06/testhooks/internal/protect"
 	"nhooyr.io/websocket"
 	"nhooyr.io/websocket/wsjson"
 )
@@ -41,15 +42,22 @@ type incomingMessage struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// authSubprotocol returns the client's "auth.<token>" subprotocol, if any,
-// so Accept selects it in the handshake response.
+// authSubprotocol returns the subprotocol Accept selects in the handshake
+// response: the client's "auth.<token>" one if it offered it, otherwise its
+// "key.<access key>" one for a protected endpoint. Browsers fail the
+// handshake if they offer subprotocols and the server selects none.
 func authSubprotocol(r *http.Request) []string {
+	var key []string
 	for _, p := range strings.Split(r.Header.Get("Sec-WebSocket-Protocol"), ",") {
-		if p = strings.TrimSpace(p); strings.HasPrefix(p, "auth.") {
+		p = strings.TrimSpace(p)
+		if strings.HasPrefix(p, "auth.") {
 			return []string{p}
 		}
+		if strings.HasPrefix(p, protect.WSProtocolPrefix) && key == nil {
+			key = []string{p}
+		}
 	}
-	return nil
+	return key
 }
 
 // ServeHTTP upgrades the connection to WebSocket and streams events.
@@ -61,7 +69,7 @@ func (ws *WS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify endpoint exists.
-	_, err := ws.db.GetEndpointBySlug(r.Context(), slug)
+	ep, err := ws.db.GetEndpointBySlug(r.Context(), slug)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			http.Error(w, "endpoint not found", http.StatusNotFound)
@@ -71,12 +79,18 @@ func (ws *WS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	// A protected endpoint streams only to a client with its access key, sent
+	// as the subprotocol "key.<access key>". What it streams is sealed anyway;
+	// this keeps out callers who can't open it, and their reply results.
+	if !unlocked(r, ep) {
+		http.Error(w, errProtected, http.StatusForbidden)
+		return
+	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns: ws.allowedOrigins,
-		// Echo the "auth.<token>" subprotocol the client offered (checked by
-		// the auth middleware). Browsers fail the handshake if they offer a
-		// subprotocol and the server doesn't select one.
+		// Echo the "auth.<token>" (checked by the auth middleware) or
+		// "key.<access key>" subprotocol the client offered.
 		Subprotocols: authSubprotocol(r),
 	})
 	if err != nil {

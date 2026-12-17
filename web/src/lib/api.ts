@@ -4,6 +4,8 @@
  */
 import type { Endpoint, CapturedRequest, PaginatedRequests, Limits } from './types';
 import { auth } from './auth.svelte';
+import { KEY_HEADER } from './protect';
+import { activeAccessKey, openRequest } from './unlocked';
 
 const BASE = '/api';
 
@@ -53,6 +55,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 		// Add client identity for endpoint filtering.
 		headers['X-Client-ID'] = getClientId();
+
+		// A password-protected endpoint's access key, once unlocked.
+		const access = activeAccessKey();
+		if (access) headers[KEY_HEADER] = access;
 
 		const res = await fetch(`${BASE}${path}`, {
 			...init,
@@ -213,14 +219,16 @@ export function recordUpgradeInterest(endpointId: string) {
 
 // --- Requests ---
 
-export function listRequests(endpointId: string, limit = 50, offset = 0) {
-	return request<PaginatedRequests>(
+/** Requests of a password-protected endpoint arrive sealed and are opened here. */
+export async function listRequests(endpointId: string, limit = 50, offset = 0) {
+	const res = await request<PaginatedRequests>(
 		`/endpoints/${endpointId}/requests?limit=${limit}&offset=${offset}`
 	);
+	return { ...res, requests: await Promise.all(res.requests.map(openRequest)) };
 }
 
-export function getRequest(reqId: string) {
-	return request<CapturedRequest>(`/requests/${reqId}`);
+export async function getRequest(reqId: string) {
+	return openRequest(await request<CapturedRequest>(`/requests/${reqId}`));
 }
 
 export function deleteRequest(reqId: string) {

@@ -14,9 +14,12 @@
 	import InspectDetail from '$lib/components/InspectDetail.svelte';
 	import ScriptEditorPage from '$lib/components/ScriptEditorPage.svelte';
 	import ForwardConfig from '$lib/components/ForwardConfig.svelte';
+	import UnlockPrompt from '$lib/components/UnlockPrompt.svelte';
+	import { deriveKeys, unwrapKey, WrongPasswordError } from '$lib/protect';
+	import { isUnlocked, lock, protectionOf, setUnlocked, tryAccessKey } from '$lib/unlocked';
 	import type { CapturedRequest, CapturedResponse, Endpoint, Limits, ResponseNeededData, ResponseInfoData, ForwardResponse, ForwardResultData } from '$lib/types';
 	import { signatureHeaders } from '$lib/types';
-	import { Copy, Check, Download, Trash2 } from 'lucide-svelte';
+	import { Copy, Check, Download, Trash2, Lock } from 'lucide-svelte';
 	import { ago, bodyText, eventLabel, forwardMayBeRunning, shortURL } from '$lib/requestutil';
 	import { formatBytes } from '$lib/utils';
 	// Endpoint pages are one person's captured traffic: keep them out of search engines.
@@ -34,6 +37,9 @@
 	// True until the first endpoint lookup settles (it may wait on the sign-in prompt).
 	let initializing = $state(true);
 	let deleteError = $state<string | null>(null);
+	// A password-protected endpoint this tab hasn't unlocked yet: the server
+	// sent only what's needed to ask for the password.
+	let lockedEndpoint = $state<Endpoint | null>(null);
 
 	// Read the saved config at use time, so scripts saved in the editor apply
 	// to the browser pipeline straight away.
@@ -95,6 +101,12 @@
 				endpointStore.clear();
 				return;
 			}
+			if (!isUnlocked(ep)) {
+				lockedEndpoint = ep;
+				endpointStore.clear();
+				return;
+			}
+			lockedEndpoint = null;
 			endpointStore.set(ep);
 			endpoint = ep;
 			const cr = ep.config?.custom_response;
@@ -181,7 +193,8 @@
 
 					requestsStore.prepend(req);
 
-					if (liveMode() === 'browser') {
+					// A protected endpoint's requests are not kept in this browser in the clear.
+					if (liveMode() === 'browser' && !protectionOf(endpointStore.current)) {
 						saveToIDB(req).catch(() => {});
 					}
 				} else if (msg.type === 'response_needed') {
@@ -368,6 +381,25 @@
 		} finally {
 			initializing = false;
 		}
+	}
+
+	// Derive the access key from the password, use it to fetch the wrapped
+	// private key, and open that. The password and the key stay in this tab.
+	async function unlockEndpoint(password: string) {
+		const p = protectionOf(lockedEndpoint);
+		if (!p || !slug) return;
+		const keys = await deriveKeys(password, p.salt, p.iterations);
+		tryAccessKey(keys.access);
+		try {
+			const full = protectionOf(await getEndpointBySlug(slug));
+			// Without the right access key the server sends the locked view again.
+			if (!full?.wrapped_key || !full.public_key) throw new WrongPasswordError();
+			setUnlocked(full.public_key, await unwrapKey(keys, full.wrapped_key, full.public_key));
+		} catch (err) {
+			lock();
+			throw err instanceof WrongPasswordError ? new Error('Wrong password. Try again.') : err;
+		}
+		await init(slug);
 	}
 
 	async function handleCopy() {
@@ -587,6 +619,8 @@
 			<a href="/" class="text-accent hover:underline">Go back</a>
 		</div>
 	</div>
+{:else if lockedEndpoint}
+	<UnlockPrompt name={lockedEndpoint.name} onUnlock={unlockEndpoint} />
 {:else if !endpointStore.current}
 	<div class="flex flex-col items-center justify-center py-20 gap-2 text-center">
 		<p class="m-0 text-body">Endpoint not found</p>
@@ -619,6 +653,9 @@
 					<span class="text-[#9AA39E]" aria-hidden="true">/</span>
 					<span class="font-medium">{ep.name || ep.slug}</span>
 					<span class="text-xs font-medium text-soft bg-chip rounded-md px-2 py-[3px]">{ep.mode === 'server' ? 'Server' : 'Browser'}</span>
+					{#if protectionOf(ep)}
+						<span class="flex items-center gap-1 text-xs font-medium text-soft bg-chip rounded-md px-2 py-[3px]" title="Requests are encrypted with this endpoint's password"><Lock class="w-3 h-3" aria-hidden="true" />Password-protected</span>
+					{/if}
 					{#if !waiting}
 						{#if wsStatus === 'connected'}
 							<span class="flex items-center gap-1.5 text-xs text-accent"><span class="w-[7px] h-[7px] rounded-full bg-accent" aria-hidden="true"></span>Live</span>

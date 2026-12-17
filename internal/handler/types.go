@@ -58,9 +58,12 @@ func (a *API) TypesForBody(w http.ResponseWriter, r *http.Request) {
 // TypesForRequest handles GET /api/requests/{reqId}/types?lang=: a type for
 // a captured request's body.
 func (a *API) TypesForRequest(w http.ResponseWriter, r *http.Request) {
-	req, err := a.db.GetRequest(r.Context(), r.PathValue("reqId"))
-	if err != nil {
-		a.writeLookupError(w, err, "request")
+	req, ep, ok := a.unlockedRequest(w, r)
+	if !ok {
+		return
+	}
+	if protectionOf(ep) != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": errSealedTypes})
 		return
 	}
 	q := r.URL.Query()
@@ -76,6 +79,13 @@ func (a *API) TypesForEndpoint(w http.ResponseWriter, r *http.Request) {
 	ep, err := a.db.GetEndpointByID(r.Context(), r.PathValue("id"))
 	if err != nil {
 		a.writeLookupError(w, err, "endpoint")
+		return
+	}
+	if !requireUnlocked(w, r, ep) {
+		return
+	}
+	if protectionOf(ep) != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": errSealedTypes})
 		return
 	}
 	q := r.URL.Query()

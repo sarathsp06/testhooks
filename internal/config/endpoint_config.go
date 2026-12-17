@@ -44,6 +44,28 @@ type EndpointConfig struct {
 	// Signature enables Standard Webhooks signature verification (the scheme
 	// Sparrow, Svix and others use) on captured requests.
 	Signature *SignatureConfig `json:"signature,omitempty"`
+
+	// Protection locks the endpoint with a password: captured requests are
+	// sealed with PublicKey before they are stored or shown, and the API and
+	// WebSocket refuse callers without the access key the password derives.
+	// Set when the endpoint is created; it can't be changed or removed later.
+	// See internal/protect.
+	Protection *ProtectionConfig `json:"protection,omitempty"`
+}
+
+// ProtectionConfig is a password-protected endpoint's key material. None of
+// it is secret on its own: the private key is wrapped with the password, and
+// only a hash of the access key is kept.
+type ProtectionConfig struct {
+	Version    int    `json:"version"`
+	PublicKey  string `json:"public_key,omitempty"`  // base64 P-256 public key that seals requests
+	Salt       string `json:"salt"`                  // base64 PBKDF2 salt
+	Iterations int    `json:"iterations"`            // PBKDF2 iterations
+	WrappedKey string `json:"wrapped_key,omitempty"` // base64 private key, wrapped with the password
+	// KeyHash is the hex SHA-256 of the access key. Stored only, never served.
+	KeyHash string `json:"key_hash,omitempty"`
+	// Key is the hex access key, accepted only when the endpoint is created.
+	Key string `json:"key,omitempty"`
 }
 
 // SignatureConfig holds the keys used to verify Standard Webhooks signatures.

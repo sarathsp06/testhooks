@@ -109,7 +109,7 @@
 			<span class="text-[13px] text-faint">
 				Any method and any path after it work, for example <span class="font-mono text-soft break-all">/h/{endpoint.slug}/events</span>.
 			</span>
-			<span class="text-[13px] text-faint">Anyone with this URL can send to it, and anyone with this page's link can read what arrived. Requests stay on this server and, by default, the oldest are pruned past 500 requests or 10 MB per endpoint. For private traffic, <a class="underline hover:text-accent" href="https://sarathsp06.github.io/testhooks/getting-started/installation/" target="_blank" rel="noopener">self-host it</a>.</span>
+			<span class="text-[13px] text-faint">Anyone with this URL can send to it, and {endpoint.config?.protection ? 'only someone with the password can read what arrived: requests are encrypted before they are stored' : "anyone with this page's link can read what arrived"}. Requests stay on this server and, by default, the oldest are pruned past 500 requests or 10 MB per endpoint. For private traffic, <a class="underline hover:text-accent" href="https://sarathsp06.github.io/testhooks/getting-started/installation/" target="_blank" rel="noopener">self-host it</a>.</span>
 		</div>
 
 		<!-- Waiting card -->
