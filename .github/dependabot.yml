@@ -1,4 +1,13 @@
-# Dependabot — automated dependency update PRs for Go modules and npm.
+# Dependabot: weekly dependency update pull requests.
+#
+# Minor and patch updates arrive as one grouped pull request per ecosystem,
+# so a week's worth of small bumps is one review. Major updates arrive one
+# package at a time, because they usually need code changes.
+#
+# Security fixes are separate: turn on "Dependabot alerts" and "Dependabot
+# security updates" in the repository's Settings → Advanced Security. Those
+# open a pull request as soon as an advisory is published, without waiting
+# for the weekly run.
 version: 2
 updates:
   # Go modules
@@ -8,22 +17,22 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 10
-    reviewers: []
-    labels:
-      - dependencies
-      - go
+    groups:
+      go-minor-and-patch:
+        update-types: [minor, patch]
 
-  # npm (frontend SPA)
+  # npm: the app's UI (web/) and the docs site (docs/)
   - package-ecosystem: npm
-    directory: /web
+    directories:
+      - /web
+      - /docs
     schedule:
       interval: weekly
       day: monday
     open-pull-requests-limit: 10
-    reviewers: []
-    labels:
-      - dependencies
-      - frontend
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
 
   # GitHub Actions
   - package-ecosystem: github-actions
@@ -32,6 +41,6 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
-    labels:
-      - dependencies
-      - ci
+    groups:
+      actions:
+        patterns: ["*"]
